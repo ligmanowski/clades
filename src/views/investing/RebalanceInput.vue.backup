@@ -1,0 +1,183 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+
+import FinanceButton from '@/components/button/FinanceButton.vue'
+import FinanceDropdown from '@/components/dropdown/FinanceDropdown.vue'
+import FinanceForm from '@/components/form/FinanceForm.vue'
+import FinanceInputNumber from '@/components/input/FinanceInputNumber.vue'
+import FinanceLabel from '@/components/label/FinanceLabel.vue'
+import FinanceToggle from '@/components/toggle/FinanceToggle.vue'
+import RebalanceSuggestionTable from '@/views/investing/RebalanceSuggestionTable.vue'
+
+// ⬇️ use the new lightweight service just for /rebalance
+import { RebalanceService } from '@/services/RebalanceService'
+import { UsePortfolioSelection } from '@/composables/UsePortfolioSelection'
+import { ExchangeRateService } from '@/services/ExchangeRateService'
+
+/** Props: toast callback provided by the parent */
+const props = defineProps<{ showToast: (severity: string, summary: string, detail?: string) => void }>()
+
+/** Selected portfolio id from shared composable */
+const { selectedId } = UsePortfolioSelection()
+
+/** Inputs */
+const currencies = [
+  { label: 'BRL', value: 'BRL' },
+  { label: 'USD', value: 'USD' },
+]
+const currency = ref<'BRL' | 'USD'>('BRL')                 // Investment Adjustment
+const homeCurrency = ref<'BRL' | 'USD'>('BRL')             // Home account
+const internationalCurrency = ref<'BRL' | 'USD'>('USD')    // International account
+
+const amount = ref<number>(0)
+const homeAmount = ref<number>(0)
+const intlAmount = ref<number>(0)
+const shouldSaveCosts = ref(true)
+
+/** Results */
+const rebalanceSuggestions = ref<any[]>([])
+const loading = ref(false)
+
+const GUID_RE = /^[0-9a-fA-F-]{36}$/
+const noop = () => {}
+
+/** Convert the three inputs to BRL using a USD→BRL spot from public sources (fallback=1) */
+async function computeTotalInBRL(): Promise<{ total: number; usdBrl: number | null }> {
+  const needsUsd =
+    currency.value === 'USD' ||
+    homeCurrency.value === 'USD' ||
+    internationalCurrency.value === 'USD'
+
+  let usdBrl: number | null = 1
+  if (needsUsd) {
+    try {
+      const rate = await ExchangeRateService.usdToBrlOn(new Date())
+      if (typeof rate === 'number' && isFinite(rate) && rate > 0) {
+        usdBrl = rate
+      } else {
+        usdBrl = 1
+      }
+    } catch {
+      usdBrl = 1 // keep default if FX lookup fails
+    }
+  }
+
+  const fx = (cur: 'BRL' | 'USD') => (cur === 'USD' ? (usdBrl ?? 1) : 1)
+
+  const total =
+    (Number(amount.value) || 0) * fx(currency.value) +
+    (Number(homeAmount.value) || 0) * fx(homeCurrency.value) +
+    (Number(intlAmount.value) || 0) * fx(internationalCurrency.value)
+
+  return { total, usdBrl }
+}
+
+async function onSubmit() {
+  // 🔒 hard re-entry guard
+  if (loading.value) return
+  loading.value = true
+
+  const pid = selectedId.value
+  if (!pid || !GUID_RE.test(pid)) {
+    props.showToast('error', 'Portfolio required', 'Please select a valid portfolio to continue.')
+    loading.value = false
+    return
+  }
+
+  try {
+    rebalanceSuggestions.value = []
+
+    const { total: totalBRL, usdBrl } = await computeTotalInBRL()
+    if (totalBRL === 0) {
+      props.showToast('warn', 'Enter an amount to rebalance (positive to add money, negative to withdraw).')
+      loading.value = false
+      return
+    }
+
+    const suggestions = await RebalanceService.getRebalanceSuggestion({
+      portfolioId: pid,
+      allocationValue: totalBRL,
+      shouldSaveCosts: shouldSaveCosts.value,
+      usdBrlRate: typeof usdBrl === 'number' && usdBrl > 0 ? usdBrl : undefined,
+    })
+
+    rebalanceSuggestions.value = suggestions ?? []
+    props.showToast(
+      rebalanceSuggestions.value.length ? 'success' : 'info',
+      rebalanceSuggestions.value.length ? 'Suggestions fetched.' : 'No suggestions',
+      rebalanceSuggestions.value.length ? '' : 'Nothing to rebalance with current targets.'
+    )
+  } catch (e: any) {
+    console.error('[Rebalance] error:', e)
+    const msg =
+      e?.response?.data?.detail ||
+      e?.response?.data?.message ||
+      e?.message ||
+      'Unexpected error'
+    props.showToast('error', 'Rebalance failed', String(msg))
+  } finally {
+    loading.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="card max-w-3xl mx-auto p-6">
+    <!-- Neutralize custom submit to avoid preventDefault() issues on non-native events
+         + block Enter to avoid accidental re-submit -->
+    <FinanceForm @submit="noop" @keydown.enter.prevent>
+      <!-- Investment Adjustment -->
+      <div class="mb-4 grid md:grid-cols-3 gap-4">
+        <div>
+          <FinanceLabel>Investment Adjustment Currency</FinanceLabel>
+          <FinanceDropdown v-model="currency" :options="currencies" optionLabel="label" optionValue="value" class="w-28" />
+        </div>
+        <div class="md:col-span-2">
+          <FinanceLabel>Investment Adjustment Amount ({{ currency }})</FinanceLabel>
+          <FinanceInputNumber v-model="amount" inputClass="w-full" />
+        </div>
+      </div>
+
+      <!-- Home Account -->
+      <div class="mb-4 grid md:grid-cols-3 gap-4">
+        <div>
+          <FinanceLabel>Home Account Currency</FinanceLabel>
+          <FinanceDropdown v-model="homeCurrency" :options="currencies" optionLabel="label" optionValue="value" class="w-28" />
+        </div>
+        <div class="md:col-span-2">
+          <FinanceLabel>Home Account Amount ({{ homeCurrency }})</FinanceLabel>
+          <FinanceInputNumber v-model="homeAmount" inputClass="w-full" />
+        </div>
+      </div>
+
+      <!-- International Account -->
+      <div class="mb-4 grid md:grid-cols-3 gap-4">
+        <div>
+          <FinanceLabel>International Account Currency</FinanceLabel>
+          <FinanceDropdown v-model="internationalCurrency" :options="currencies" optionLabel="label" optionValue="value" class="w-28" />
+        </div>
+        <div class="md:col-span-2">
+          <FinanceLabel>International Account Amount ({{ internationalCurrency }})</FinanceLabel>
+          <FinanceInputNumber v-model="intlAmount" inputClass="w-full" />
+        </div>
+      </div>
+
+      <!-- Save Transaction Costs & Submit -->
+      <div class="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 mt-6">
+        <div class="flex items-center gap-2">
+          <FinanceLabel>Save Transaction Costs</FinanceLabel>
+          <FinanceToggle v-model="shouldSaveCosts" />
+        </div>
+
+        <!-- Trigger via click to avoid duplicate/native submits -->
+        <FinanceButton type="button" :disabled="loading" @click="onSubmit">
+          {{ loading ? 'Calculating…' : 'Rebalance' }}
+        </FinanceButton>
+      </div>
+    </FinanceForm>
+
+    <div class="mt-8">
+      <RebalanceSuggestionTable :data="rebalanceSuggestions" />
+    </div>
+  </div>
+</template>
